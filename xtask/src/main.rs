@@ -1,5 +1,6 @@
 use core::str;
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -26,10 +27,10 @@ fn main() {
     }
 
     let chips = if args.chips.is_empty() {
-        let mut chips: Vec<String> = fs::read_dir("./patch")
+        let mut chips: Vec<String> = fs::read_dir("./libs")
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().join("sdkconfig.defaults").is_file())
+            .filter(|e| e.path().is_dir())
             .map(|e| e.file_name().into_string().unwrap())
             .collect();
         chips.sort();
@@ -38,8 +39,12 @@ fn main() {
         args.chips
     };
 
+    let previous_version = fs::read_to_string("version").unwrap();
+    let mut bt_sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for chip in chips {
-        process(&chip);
+        for source in process(&chip) {
+            bt_sources.entry(source).or_default().push(chip.clone());
+        }
     }
 
     // copy chip independent headers
@@ -238,6 +243,8 @@ fn main() {
         r#""#,
     );
 
+    report_bt_os_adapter_changes(&idf_path, &previous_version, &bt_sources);
+
     // update version file
     let version = idf_version();
     log::info!("ESP-IDF version {}", &version);
@@ -245,7 +252,9 @@ fn main() {
     fs::write("version", &version).unwrap();
 }
 
-fn process(chip: &str) {
+/// Returns the ESP-IDF sources (relative to `IDF_PATH`) that define the BT OS adapter
+/// declarations esp-radio mirrors by hand.
+fn process(chip: &str) -> Vec<String> {
     log::info!("Processing {chip}");
 
     // clean
@@ -259,25 +268,32 @@ fn process(chip: &str) {
     log::info!("Build");
 
     let idf_path = std::env::var("IDF_PATH").unwrap();
-    let patch = format!("./patch/{chip}/sdkconfig.defaults");
-    if !Path::new(&patch).exists() {
-        let has_wifi = Path::new(&format!("{idf_path}/components/esp_wifi/lib/{chip}")).exists();
-        let template = ["esp32c6", "esp32c5", "esp32h2", "esp32h4"]
-            .into_iter()
-            .find(|c| {
-                Path::new(&format!("./patch/{c}/sdkconfig.defaults")).exists()
-                    && Path::new(&format!("{idf_path}/components/esp_wifi/lib/{c}")).exists()
-                        == has_wifi
-            })
-            .unwrap_or_else(|| panic!("No sdkconfig.defaults template for {chip}"));
-        log::warn!("{chip}: no {patch}, copied it from {template}");
-        copy_file(&format!("./patch/{template}/sdkconfig.defaults"), &patch);
-    }
-
-    copy_file(&patch, "./helper_project/sdkconfig.defaults");
+    let has_wifi = Path::new(&format!("{idf_path}/components/esp_wifi/lib/{chip}")).exists();
+    let bt_target = bt_target(&idf_path, chip);
+    let has_bt = Path::new(&format!("{idf_path}/components/bt/include/{bt_target}")).exists();
+    let sdkconfig_defaults: String = fs::read_to_string("./patch/sdkconfig.defaults")
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            if line.starts_with("CONFIG_BT_") {
+                has_bt
+            } else if line.starts_with("CONFIG_WPA_")
+                || line.starts_with("CONFIG_ESP_WIFI_")
+                || line.starts_with("CONFIG_ESP32_WIFI_")
+                || line.starts_with("CONFIG_MBEDTLS_")
+            {
+                has_wifi
+            } else {
+                true
+            }
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write("./helper_project/sdkconfig.defaults", sdkconfig_defaults).unwrap();
 
     let target_arg = format!("-DIDF_TARGET={chip}");
     build("helper_project", &["--preview", &target_arg, "build"]);
+    remove_file("./helper_project/sdkconfig.defaults");
 
     let sdkconfig = fs::read_to_string("./helper_project/build/config/sdkconfig.h").unwrap();
     let has_cfg = |name: &str| sdkconfig.contains(&format!("#define {name} 1"));
@@ -339,7 +355,7 @@ fn process(chip: &str) {
     );
 
     // bt
-    let bt_target = has_bt.then(|| bt_target(&idf_path, chip));
+    let bt_target = has_bt.then_some(bt_target);
     if let Some(bt_target) = &bt_target {
         let bt_lib_dir = [
             format!(
@@ -397,7 +413,8 @@ fn process(chip: &str) {
         &format!("{idf_path}/components/soc/{chip}/include/soc/clk_tree_defs.h"),
         &format!("{dst}/soc/clk_tree_defs.h"),
     );
-    if has_bt {
+    let mut bt_sources = Vec::new();
+    if let Some(bt_target) = &bt_target {
         replace_in_file(
             &format!("{dst}/esp_bt.h"),
             r#"#include "esp_task.h""#,
@@ -427,6 +444,22 @@ fn process(chip: &str) {
                     ),
                     &format!("{dst}/{header}"),
                 );
+            }
+        }
+
+        if esp_bt.contains("btdm_user_cfg.h") {
+            bt_sources.push("components/bt/porting_btdm/controller/ble/src/ble.c".to_string());
+            bt_sources.push(
+                "components/bt/porting_btdm/controller/btdm_common/include/btdm_osal.h".to_string(),
+            );
+        } else {
+            bt_sources.push(format!("components/bt/controller/{bt_target}/bt.c"));
+        }
+        if esp_bt.contains("nimble/nimble_npl.h") {
+            for header in ["npl_freertos.h", "nimble_npl_os.h"] {
+                bt_sources.push(format!(
+                    "components/bt/porting/npl/freertos/include/nimble/{header}"
+                ));
             }
         }
     }
@@ -500,6 +533,210 @@ fn process(chip: &str) {
             &format!("{dst}/hal/modem_syscon_ll.h"),
         );
     }
+
+    bt_sources
+}
+
+/// esp-radio mirrors the BT controller's OS adapter structs, their version and magic
+/// constants, and the controller's `extern` functions by hand. ESP-IDF keeps them private
+/// in the controller sources, so print every one of them that changed since the previous
+/// ESP-IDF version for whoever updates esp-radio.
+fn report_bt_os_adapter_changes(
+    idf_path: &str,
+    previous_version: &str,
+    sources: &BTreeMap<String, Vec<String>>,
+) {
+    let Some(previous_rev) = idf_git_rev(previous_version) else {
+        eprintln!("WARNING: can't parse the ESP-IDF revision from `version`, skipping the BT OS adapter check");
+        return;
+    };
+    let rev_exists = std::process::Command::new("git")
+        .args(["-C", idf_path, "rev-parse", "--verify", "--quiet"])
+        .arg(format!("{previous_rev}^{{commit}}"))
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !rev_exists {
+        eprintln!(
+            "WARNING: ESP-IDF revision {previous_rev} isn't in {idf_path}, skipping the BT OS adapter check. Fetch it and run again to see what esp-radio needs to update."
+        );
+        return;
+    }
+
+    let mut changed = false;
+    for (source, chips) in sources {
+        let current = fs::read_to_string(format!("{idf_path}/{source}")).unwrap_or_default();
+        let Some(previous) = git_show(idf_path, previous_rev, source) else {
+            eprintln!(
+                "WARNING: {source} ({}) is new since ESP-IDF {previous_rev}, write its esp-radio OS adapter by hand",
+                chips.join(", ")
+            );
+            changed = true;
+            continue;
+        };
+
+        let previous = c_decls(&previous);
+        let current = c_decls(&current);
+        let mut report = String::new();
+        for (name, old) in &previous {
+            match current.get(name) {
+                None => report.push_str(&format!("  removed {name}\n{}", indent(old, "    - "))),
+                Some(new) if normalize(old) != normalize(new) => {
+                    report.push_str(&format!("  changed {name}\n{}", line_diff(old, new)))
+                }
+                Some(_) => {}
+            }
+        }
+        for (name, new) in &current {
+            if !previous.contains_key(name) {
+                report.push_str(&format!("  added {name}\n{}", indent(new, "    + ")));
+            }
+        }
+
+        if !report.is_empty() {
+            eprintln!(
+                "WARNING: BT OS adapter declarations in {source} ({}) changed since ESP-IDF {previous_rev}:\n{report}",
+                chips.join(", ")
+            );
+            changed = true;
+        }
+    }
+
+    if changed {
+        eprintln!("WARNING: update the matching hand-written declarations in esp-radio");
+    }
+}
+
+/// `idf.py --version` prints `git describe` output, e.g. `ESP-IDF v6.1-255-g4dbfecac7e3`.
+fn idf_git_rev(version: &str) -> Option<&str> {
+    let describe = version.split_whitespace().last()?;
+    let describe = describe.strip_suffix("-dirty").unwrap_or(describe);
+    Some(
+        describe
+            .rsplit_once("-g")
+            .map_or(describe, |(_, hash)| hash),
+    )
+}
+
+fn git_show(repo: &str, rev: &str, path: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["-C", repo, "show", &format!("{rev}:{path}")])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Collects the version and magic `#define`s, the struct definitions and the `extern`
+/// declarations of a C source, keyed by name.
+fn c_decls(content: &str) -> BTreeMap<String, String> {
+    let mut decls = BTreeMap::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(rest) = line.strip_prefix("#define ") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if name.contains("VERSION")
+                || name.contains("MAGIC")
+                || name == "OSI_FUNCS_TIME_BLOCKING"
+            {
+                decls.insert(name.to_string(), line.to_string());
+            }
+        } else if (line.starts_with("struct ") || line.starts_with("typedef struct"))
+            && line.trim_end().ends_with('{')
+            && !line.contains('=')
+        {
+            let start = i;
+            while i < lines.len() && !lines[i].starts_with('}') {
+                i += 1;
+            }
+            let end = i.min(lines.len() - 1);
+            let name = if line.starts_with("typedef") {
+                lines[end]
+                    .trim_start_matches('}')
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_string()
+            } else {
+                line.trim_end_matches('{').trim().to_string()
+            };
+            decls.insert(name, lines[start..=end].join("\n"));
+        } else if line.starts_with("extern ") && !line.starts_with("extern \"C\"") {
+            let start = i;
+            while i < lines.len() && !lines[i].contains(';') {
+                i += 1;
+            }
+            let end = i.min(lines.len() - 1);
+            let decl = lines[start..=end].join("\n");
+            let name = decl
+                .split('(')
+                .next()
+                .and_then(|head| head.split(|c: char| c.is_whitespace() || c == '*').last())
+                .unwrap_or("")
+                .trim_end_matches(';')
+                .to_string();
+            decls.insert(format!("extern {name}"), decl);
+        }
+        i += 1;
+    }
+    decls
+}
+
+/// Drops comments and whitespace differences, which don't change the ABI.
+fn normalize(decl: &str) -> Vec<String> {
+    decl.lines()
+        .map(|line| {
+            let line = line.split("//").next().unwrap();
+            let line = match (line.find("/*"), line.find("*/")) {
+                (Some(start), Some(end)) if start < end => {
+                    format!("{}{}", &line[..start], &line[end + 2..])
+                }
+                _ => line.to_string(),
+            };
+            line.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn indent(text: &str, prefix: &str) -> String {
+    text.lines()
+        .map(|line| format!("{prefix}{line}\n"))
+        .collect()
+}
+
+fn line_diff(old: &str, new: &str) -> String {
+    let old: Vec<&str> = old.lines().collect();
+    let new: Vec<&str> = new.lines().collect();
+    let mut lcs = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            lcs[i][j] = if old[i].trim() == new[j].trim() {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+
+    let mut out = String::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i].trim() == new[j].trim() {
+            out.push_str(&format!("      {}\n", old[i]));
+            i += 1;
+            j += 1;
+        } else if j < new.len() && (i == old.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
+            out.push_str(&format!("    + {}\n", new[j]));
+            j += 1;
+        } else {
+            out.push_str(&format!("    - {}\n", old[i]));
+            i += 1;
+        }
+    }
+    out
 }
 
 fn remove_dir_all(path: &str) {

@@ -24,6 +24,7 @@ GPATH
 # Example project files
 helper_project/sdkconfig
 helper_project/sdkconfig.old
+helper_project/sdkconfig.defaults
 helper_project/build
 
 # VS Code Settings
