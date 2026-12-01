@@ -1,5 +1,6 @@
 use core::str;
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -26,25 +27,24 @@ fn main() {
     }
 
     let chips = if args.chips.is_empty() {
-        vec![
-            "esp32".to_string(),
-            "esp32s2".to_string(),
-            "esp32s3".to_string(),
-            "esp32s31".to_string(),
-            "esp32c2".to_string(),
-            "esp32c3".to_string(),
-            "esp32c6".to_string(),
-            "esp32h2".to_string(),
-            "esp32c5".to_string(),
-            "esp32c61".to_string(),
-            "esp32h4".to_string(),
-        ]
+        let mut chips: Vec<String> = fs::read_dir("./libs")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        chips.sort();
+        chips
     } else {
         args.chips
     };
 
+    let previous_version = fs::read_to_string("version").unwrap();
+    let mut bt_sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for chip in chips {
-        process(&chip);
+        for source in process(&chip) {
+            bt_sources.entry(source).or_default().push(chip.clone());
+        }
     }
 
     // copy chip independent headers
@@ -52,6 +52,18 @@ fn main() {
     let dst = "./include";
 
     log::info!("Copy common headers");
+    // Headers ESP-IDF dropped would otherwise linger, so only keep the chip directories.
+    for entry in fs::read_dir(dst).unwrap().filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.is_dir() && Path::new("./libs").join(entry.file_name()).is_dir() {
+            continue;
+        }
+        if path.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+    }
     copy_files(
         &format!("{idf_path}/components/wpa_supplicant/esp_supplicant/include"),
         &format!("{dst}"),
@@ -135,6 +147,28 @@ fn main() {
         &format!("{idf_path}/components/esp_common/include/esp_types.h"),
         &format!("{dst}/esp_types.h"),
     );
+    copy_file(
+        &format!("{idf_path}/components/esp_common/include/esp_assert.h"),
+        &format!("{dst}/esp_assert.h"),
+    );
+    copy_file(
+        &format!("{idf_path}/components/esp_hw_support/etm/include/esp_etm.h"),
+        &format!("{dst}/esp_etm.h"),
+    );
+    copy_file(
+        &format!("{idf_path}/components/hal/include/hal/etm_types.h"),
+        &format!("{dst}/hal/etm_types.h"),
+    );
+    copy_file(
+        &format!("{idf_path}/components/bt/host/nimble/nimble/nimble/include/nimble/nimble_npl.h"),
+        &format!("{dst}/nimble/nimble_npl.h"),
+    );
+    copy_file(
+        &format!(
+            "{idf_path}/components/bt/host/nimble/nimble/porting/npl/dummy/include/nimble/nimble_npl_os.h"
+        ),
+        &format!("{dst}/nimble/nimble_npl_os.h"),
+    );
 
     copy_file(
         &format!("{idf_path}/components/esp_hal_pmu/include/hal/pmu_types.h"),
@@ -153,8 +187,16 @@ fn main() {
         &format!("{dst}/hal/modem_clock_hal.h"),
     );
 
-    replace_in_file(&format!("{dst}/hal/modem_clock_hal.h"), r#"#include "hal/regi2c_ctrl_ll.h""#, "");
-    replace_in_file(&format!("{dst}/esp_private/esp_modem_clock.h"), r#"#include "hal/regi2c_ctrl_ll.h""#, "");
+    replace_in_file(
+        &format!("{dst}/hal/modem_clock_hal.h"),
+        r#"#include "hal/regi2c_ctrl_ll.h""#,
+        "",
+    );
+    replace_in_file(
+        &format!("{dst}/esp_private/esp_modem_clock.h"),
+        r#"#include "hal/regi2c_ctrl_ll.h""#,
+        "",
+    );
 
     replace_in_file(&format!("{dst}/esp_coexist_internal.h"), "private/", "");
     replace_in_file(
@@ -213,6 +255,8 @@ fn main() {
         r#""#,
     );
 
+    report_bt_os_adapter_changes(&idf_path, &previous_version, &bt_sources);
+
     // update version file
     let version = idf_version();
     log::info!("ESP-IDF version {}", &version);
@@ -220,7 +264,9 @@ fn main() {
     fs::write("version", &version).unwrap();
 }
 
-fn process(chip: &str) {
+/// Returns the ESP-IDF sources (relative to `IDF_PATH`) that define the BT OS adapter
+/// declarations esp-radio mirrors by hand.
+fn process(chip: &str) -> Vec<String> {
     log::info!("Processing {chip}");
 
     // clean
@@ -233,29 +279,53 @@ fn process(chip: &str) {
     // build
     log::info!("Build");
 
-    copy_file(
-        &format!("./patch/{chip}/sdkconfig.defaults"),
-        "./helper_project/sdkconfig.defaults",
-    );
+    let idf_path = std::env::var("IDF_PATH").unwrap();
+    let has_wifi = Path::new(&format!("{idf_path}/components/esp_wifi/lib/{chip}")).exists();
+    let bt_target = bt_target(&idf_path, chip);
+    let has_bt = Path::new(&format!("{idf_path}/components/bt/include/{bt_target}")).exists();
+    let sdkconfig_defaults: String = fs::read_to_string("./patch/sdkconfig.defaults")
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            if line.starts_with("CONFIG_BT_") {
+                has_bt
+            } else if line.starts_with("CONFIG_WPA_")
+                || line.starts_with("CONFIG_ESP_WIFI_")
+                || line.starts_with("CONFIG_ESP32_WIFI_")
+                || line.starts_with("CONFIG_MBEDTLS_")
+            {
+                has_wifi
+            } else {
+                true
+            }
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write("./helper_project/sdkconfig.defaults", sdkconfig_defaults).unwrap();
 
     let target_arg = format!("-DIDF_TARGET={chip}");
-    // ESP32-S31 and ESP32-H4 are still preview targets in ESP-IDF 6.1.
-    if chip == "esp32s31" || chip == "esp32h4" {
-        build("helper_project", &["--preview", &target_arg, "build"]);
-    } else {
-        build("helper_project", &[&target_arg, "build"]);
-    }
+    build("helper_project", &["--preview", &target_arg, "build"]);
+    remove_file("./helper_project/sdkconfig.defaults");
+
+    let sdkconfig = fs::read_to_string("./helper_project/build/config/sdkconfig.h").unwrap();
+    let has_cfg = |name: &str| sdkconfig.contains(&format!("#define {name} 1"));
+    let has_wifi = has_cfg("CONFIG_SOC_WIFI_SUPPORTED");
+    let has_bt = has_cfg("CONFIG_SOC_BT_SUPPORTED");
+    let is_xtensa = has_cfg("CONFIG_IDF_TARGET_ARCH_XTENSA");
 
     let dst = format!("./libs/{chip}/");
     remove_dir_all(&dst);
     mk_dir(&dst);
 
-    let has_wifi = !["esp32h2", "esp32h4"].contains(&chip);
-
     if has_wifi {
         log::info!("Create libregulatory.a");
-        ar(chip, "helper_project",
-            &[&format!("../{dst}/libregulatory.a"), "./build/esp-idf/esp_wifi/CMakeFiles/__idf_esp_wifi.dir/regulatory/esp_wifi_regulatory.c.obj",],
+        ar(
+            is_xtensa,
+            "helper_project",
+            &[
+                &format!("../{dst}/libregulatory.a"),
+                "./build/esp-idf/esp_wifi/CMakeFiles/__idf_esp_wifi.dir/regulatory/esp_wifi_regulatory.c.obj",
+            ],
         );
     }
 
@@ -277,62 +347,17 @@ fn process(chip: &str) {
     }
 
     // blobs from ESP-IDF installation
-    let idf_path = std::env::var("IDF_PATH").unwrap();
-
     // phy
-    copy_file(
-        &format!("{idf_path}/components/esp_phy/lib/{chip}/libphy.a"),
-        &format!("{dst}/libphy.a"),
-    );
-
-    if chip == "esp32" {
-        copy_file(
-            &format!("{idf_path}/components/esp_phy/lib/{chip}/librtc.a"),
-            &format!("{dst}/librtc.a"),
-        );
-    }
-
-    if chip != "esp32" && chip != "esp32s2" {
-        copy_file(
-            &format!("{idf_path}/components/esp_phy/lib/{chip}/libbtbb.a"),
-            &format!("{dst}/libbtbb.a"),
-        );
+    for lib in ["libphy.a", "librtc.a", "libbtbb.a"] {
+        let src = format!("{idf_path}/components/esp_phy/lib/{chip}/{lib}");
+        if Path::new(&src).exists() {
+            copy_file(&src, &format!("{dst}/{lib}"));
+        }
     }
 
     // wifi
     if has_wifi {
-        copy_file(
-            &format!("{idf_path}/components/esp_wifi/lib/{chip}/libcore.a"),
-            &format!("{dst}/libcore.a"),
-        );
-        copy_file(
-            &format!("{idf_path}/components/esp_wifi/lib/{chip}/libpp.a"),
-            &format!("{dst}/libpp.a"),
-        );
-        copy_file(
-            &format!("{idf_path}/components/esp_wifi/lib/{chip}/libespnow.a"),
-            &format!("{dst}/libespnow.a"),
-        );
-        if chip != "esp32c2" {
-            copy_file(
-                &format!("{idf_path}/components/esp_wifi/lib/{chip}/libmesh.a"),
-                &format!("{dst}/libmesh.a"),
-            );
-        }
-        copy_file(
-            &format!("{idf_path}/components/esp_wifi/lib/{chip}/libnet80211.a"),
-            &format!("{dst}/libnet80211.a"),
-        );
-        copy_file(
-            &format!("{idf_path}/components/esp_wifi/lib/{chip}/libsmartconfig.a"),
-            &format!("{dst}/libsmartconfig.a"),
-        );
-        if chip != "esp32c2" {
-            copy_file(
-                &format!("{idf_path}/components/esp_wifi/lib/{chip}/libwapi.a"),
-                &format!("{dst}/libwapi.a"),
-            );
-        }
+        copy_files(&format!("{idf_path}/components/esp_wifi/lib/{chip}"), &dst);
     }
 
     // coex
@@ -342,105 +367,26 @@ fn process(chip: &str) {
     );
 
     // bt
-    match chip {
-        "esp32" => {
-            copy_file(
-                &format!("{idf_path}/components/bt/controller/lib_esp32/esp32/libbtdm_app.a"),
-                &format!("{dst}/libbtdm_app.a"),
-            );
+    let bt_target = has_bt.then_some(bt_target);
+    if let Some(bt_target) = &bt_target {
+        let bt_lib_dir = [
+            format!(
+                "{idf_path}/components/bt/controller/lib_{bt_target}/{bt_target}-bt-lib/{chip}"
+            ),
+            format!("{idf_path}/components/bt/controller/lib_{bt_target}/{bt_target}-bt-lib"),
+            format!("{idf_path}/components/bt/controller/lib_{bt_target}/{chip}"),
+            format!("{idf_path}/components/bt/controller/lib_{bt_target}_family/{chip}"),
+        ]
+        .into_iter()
+        .find(|dir| Path::new(dir).is_dir())
+        .unwrap_or_else(|| panic!("Unknown chip to copy bt libs: {chip}"));
+
+        for entry in fs::read_dir(&bt_lib_dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if name.starts_with("lib") && name.ends_with(".a") && !name.ends_with("_flash.a") {
+                copy_file(&format!("{bt_lib_dir}/{name}"), &format!("{dst}/{name}"));
+            }
         }
-        "esp32c3" => {
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32c3_family/esp32c3/libbtdm_app.a"
-                ),
-                &format!("{dst}/libbtdm_app.a"),
-            );
-        }
-        "esp32s3" => {
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32c3_family/esp32s3/libbtdm_app.a"
-                ),
-                &format!("{dst}/libbtdm_app.a"),
-            );
-        }
-        "esp32s2" => (),
-        "esp32c2" => {
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32c2/esp32c2-bt-lib/libble_app.a"
-                ),
-                &format!("{dst}/libble_app.a"),
-            );
-        }
-        "esp32c6" => {
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32c6/esp32c6-bt-lib/esp32c6/libble_app.a"
-                ),
-                &format!("{dst}/libble_app.a"),
-            );
-        }
-        "esp32h2" => {
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32h2/esp32h2-bt-lib/esp32h2/libble_app.a"
-                ),
-                &format!("{dst}/libble_app.a"),
-            );
-        }
-        "esp32c5" => {
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32c5/esp32c5-bt-lib/libble_app.a"
-                ),
-                &format!("{dst}/libble_app.a"),
-            );
-        }
-        "esp32c61" => {
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32c6/esp32c6-bt-lib/esp32c61/libble_app.a"
-                ),
-                &format!("{dst}/libble_app.a"),
-            );
-        }
-        "esp32s31" => {
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32s31/esp32s31-bt-lib/libble_app.a"
-                ),
-                &format!("{dst}/libble_app.a"),
-            );
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32s31/esp32s31-bt-lib/libbredr_app.a"
-                ),
-                &format!("{dst}/libbredr_app.a"),
-            );
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32s31/esp32s31-bt-lib/libbtdm_common.a"
-                ),
-                &format!("{dst}/libbtdm_common.a"),
-            );
-        }
-        "esp32h4" => {
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32h4/esp32h4-bt-lib/libble_app.a"
-                ),
-                &format!("{dst}/libble_app.a"),
-            );
-            copy_file(
-                &format!(
-                    "{idf_path}/components/bt/controller/lib_esp32h4/esp32h4-bt-lib/libbtdm_common.a"
-                ),
-                &format!("{dst}/libbtdm_common.a"),
-            );
-        }
-        _ => panic!("Unknown chip to copy bt libs"),
     }
 
     // copy headers
@@ -453,23 +399,11 @@ fn process(chip: &str) {
         &format!("{idf_path}/components/esp_phy/{chip}/include"),
         &format!("{dst}"),
     );
-    if chip != "esp32s2" {
-        if chip == "esp32s3" {
-            copy_files(
-                &format!("{idf_path}/components/bt/include/esp32c3/include"),
-                &format!("{dst}"),
-            );
-        } else if chip == "esp32c61" {
-            copy_files(
-                &format!("{idf_path}/components/bt/include/esp32c6/include"),
-                &format!("{dst}"),
-            );
-        } else {
-            copy_files(
-                &format!("{idf_path}/components/bt/include/{chip}/include"),
-                &format!("{dst}"),
-            );
-        }
+    if let Some(bt_target) = &bt_target {
+        copy_files(
+            &format!("{idf_path}/components/bt/include/{bt_target}/include"),
+            &format!("{dst}"),
+        );
     }
     copy_file(
         "./helper_project/build/config/sdkconfig.h",
@@ -491,15 +425,13 @@ fn process(chip: &str) {
         &format!("{idf_path}/components/soc/{chip}/include/soc/clk_tree_defs.h"),
         &format!("{dst}/soc/clk_tree_defs.h"),
     );
-    if chip != "esp32s2" {
+    let mut bt_sources = Vec::new();
+    if let Some(bt_target) = &bt_target {
         replace_in_file(
             &format!("{dst}/esp_bt.h"),
             r#"#include "esp_task.h""#,
             r#""#,
         );
-    }
-
-    if chip != "esp32s2" {
         replace_in_file(
             &format!("{dst}/esp_bt.h"),
             r#"#include "../../../../controller/"#,
@@ -510,50 +442,59 @@ fn process(chip: &str) {
             r#"#include "../../../controller/"#,
             r#"//#include "../../../controller/"#,
         );
-    }
 
-    if chip == "esp32c2" || chip == "esp32c6" || chip == "esp32h2" {
-        copy_file(
-            &format!("{idf_path}/components/bt/controller/{chip}/esp_bt_cfg.h"),
-            &format!("{dst}/esp_bt_cfg.h"),
-        );
-    }
+        let esp_bt = fs::read_to_string(format!("{dst}/esp_bt.h")).unwrap();
+        for (sub, header) in [
+            ("btdm_common", "btdm_user_cfg.h"),
+            ("ble", "ble_user_cfg.h"),
+            ("bredr", "bredr_user_cfg.h"),
+        ] {
+            if esp_bt.contains(header) {
+                copy_file(
+                    &format!(
+                        "{idf_path}/components/bt/porting_btdm/controller/{sub}/include/{header}"
+                    ),
+                    &format!("{dst}/{header}"),
+                );
+            }
+        }
 
-    if chip == "esp32s31" || chip == "esp32h4" {
-        copy_file(
-            &format!(
-                "{idf_path}/components/bt/porting_btdm/controller/btdm_common/include/btdm_user_cfg.h"
-            ),
-            &format!("{dst}/btdm_user_cfg.h"),
-        );
-        copy_file(
-            &format!(
-                "{idf_path}/components/bt/porting_btdm/controller/ble/include/ble_user_cfg.h"
-            ),
-            &format!("{dst}/ble_user_cfg.h"),
-        );
-    }
-
-    if chip == "esp32s31" {
-        copy_file(
-            &format!(
-                "{idf_path}/components/bt/porting_btdm/controller/bredr/include/bredr_user_cfg.h"
-            ),
-            &format!("{dst}/bredr_user_cfg.h"),
-        );
+        if esp_bt.contains("btdm_user_cfg.h") {
+            bt_sources.push("components/bt/porting_btdm/controller/ble/src/ble.c".to_string());
+            bt_sources.push(
+                "components/bt/porting_btdm/controller/btdm_common/include/btdm_osal.h".to_string(),
+            );
+        } else {
+            bt_sources.push(format!("components/bt/controller/{bt_target}/bt.c"));
+        }
+        if esp_bt.contains("nimble/nimble_npl.h") {
+            for header in ["npl_freertos.h", "nimble_npl_os.h"] {
+                bt_sources.push(format!(
+                    "components/bt/porting/npl/freertos/include/nimble/{header}"
+                ));
+            }
+        }
     }
 
     copy_file(
         &format!("{idf_path}/components/soc/{chip}/include/soc/soc.h"),
         &format!("{dst}/soc/soc.h"),
     );
-    let reg_base_dir = if chip == "esp32h4" { "include" } else { "register" };
+    let reg_base_dir = if Path::new(&format!(
+        "{idf_path}/components/soc/{chip}/register/soc/reg_base.h"
+    ))
+    .exists()
+    {
+        "register"
+    } else {
+        "include"
+    };
     copy_file(
         &format!("{idf_path}/components/soc/{chip}/{reg_base_dir}/soc/reg_base.h"),
         &format!("{dst}/soc/reg_base.h"),
     );
 
-    let soc_pmu_supported = ["esp32c6", "esp32h2", "esp32s31", "esp32h4"].contains(&chip);
+    let soc_pmu_supported = has_cfg("CONFIG_SOC_PMU_SUPPORTED");
     if soc_pmu_supported {
         copy_file(
             &format!("{idf_path}/components/esp_hal_pmu/{chip}/include/hal/pmu_hal.h"),
@@ -585,7 +526,7 @@ fn process(chip: &str) {
         );
     }
 
-    let modem_lock_is_independent = ["esp32c6", "esp32h2", "esp32s31", "esp32h4"].contains(&chip);
+    let modem_lock_is_independent = has_cfg("CONFIG_SOC_MODEM_CLOCK_IS_INDEPENDENT");
     if modem_lock_is_independent {
         copy_file(
             &format!("{idf_path}/components/soc/{chip}/include/modem/modem_syscon_struct.h"),
@@ -604,6 +545,210 @@ fn process(chip: &str) {
             &format!("{dst}/hal/modem_syscon_ll.h"),
         );
     }
+
+    bt_sources
+}
+
+/// esp-radio mirrors the BT controller's OS adapter structs, their version and magic
+/// constants, and the controller's `extern` functions by hand. ESP-IDF keeps them private
+/// in the controller sources, so print every one of them that changed since the previous
+/// ESP-IDF version for whoever updates esp-radio.
+fn report_bt_os_adapter_changes(
+    idf_path: &str,
+    previous_version: &str,
+    sources: &BTreeMap<String, Vec<String>>,
+) {
+    let Some(previous_rev) = idf_git_rev(previous_version) else {
+        eprintln!("WARNING: can't parse the ESP-IDF revision from `version`, skipping the BT OS adapter check");
+        return;
+    };
+    let rev_exists = std::process::Command::new("git")
+        .args(["-C", idf_path, "rev-parse", "--verify", "--quiet"])
+        .arg(format!("{previous_rev}^{{commit}}"))
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !rev_exists {
+        eprintln!(
+            "WARNING: ESP-IDF revision {previous_rev} isn't in {idf_path}, skipping the BT OS adapter check. Fetch it and run again to see what esp-radio needs to update."
+        );
+        return;
+    }
+
+    let mut changed = false;
+    for (source, chips) in sources {
+        let current = fs::read_to_string(format!("{idf_path}/{source}")).unwrap_or_default();
+        let Some(previous) = git_show(idf_path, previous_rev, source) else {
+            eprintln!(
+                "WARNING: {source} ({}) is new since ESP-IDF {previous_rev}, write its esp-radio OS adapter by hand",
+                chips.join(", ")
+            );
+            changed = true;
+            continue;
+        };
+
+        let previous = c_decls(&previous);
+        let current = c_decls(&current);
+        let mut report = String::new();
+        for (name, old) in &previous {
+            match current.get(name) {
+                None => report.push_str(&format!("  removed {name}\n{}", indent(old, "    - "))),
+                Some(new) if normalize(old) != normalize(new) => {
+                    report.push_str(&format!("  changed {name}\n{}", line_diff(old, new)))
+                }
+                Some(_) => {}
+            }
+        }
+        for (name, new) in &current {
+            if !previous.contains_key(name) {
+                report.push_str(&format!("  added {name}\n{}", indent(new, "    + ")));
+            }
+        }
+
+        if !report.is_empty() {
+            eprintln!(
+                "WARNING: BT OS adapter declarations in {source} ({}) changed since ESP-IDF {previous_rev}:\n{report}",
+                chips.join(", ")
+            );
+            changed = true;
+        }
+    }
+
+    if changed {
+        eprintln!("WARNING: update the matching hand-written declarations in esp-radio");
+    }
+}
+
+/// `idf.py --version` prints `git describe` output, e.g. `ESP-IDF v6.1-255-g4dbfecac7e3`.
+fn idf_git_rev(version: &str) -> Option<&str> {
+    let describe = version.split_whitespace().last()?;
+    let describe = describe.strip_suffix("-dirty").unwrap_or(describe);
+    Some(
+        describe
+            .rsplit_once("-g")
+            .map_or(describe, |(_, hash)| hash),
+    )
+}
+
+fn git_show(repo: &str, rev: &str, path: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["-C", repo, "show", &format!("{rev}:{path}")])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Collects the version and magic `#define`s, the struct definitions and the `extern`
+/// declarations of a C source, keyed by name.
+fn c_decls(content: &str) -> BTreeMap<String, String> {
+    let mut decls = BTreeMap::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(rest) = line.strip_prefix("#define ") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if name.contains("VERSION")
+                || name.contains("MAGIC")
+                || name == "OSI_FUNCS_TIME_BLOCKING"
+            {
+                decls.insert(name.to_string(), line.to_string());
+            }
+        } else if (line.starts_with("struct ") || line.starts_with("typedef struct"))
+            && line.trim_end().ends_with('{')
+            && !line.contains('=')
+        {
+            let start = i;
+            while i < lines.len() && !lines[i].starts_with('}') {
+                i += 1;
+            }
+            let end = i.min(lines.len() - 1);
+            let name = if line.starts_with("typedef") {
+                lines[end]
+                    .trim_start_matches('}')
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_string()
+            } else {
+                line.trim_end_matches('{').trim().to_string()
+            };
+            decls.insert(name, lines[start..=end].join("\n"));
+        } else if line.starts_with("extern ") && !line.starts_with("extern \"C\"") {
+            let start = i;
+            while i < lines.len() && !lines[i].contains(';') {
+                i += 1;
+            }
+            let end = i.min(lines.len() - 1);
+            let decl = lines[start..=end].join("\n");
+            let name = decl
+                .split('(')
+                .next()
+                .and_then(|head| head.split(|c: char| c.is_whitespace() || c == '*').last())
+                .unwrap_or("")
+                .trim_end_matches(';')
+                .to_string();
+            decls.insert(format!("extern {name}"), decl);
+        }
+        i += 1;
+    }
+    decls
+}
+
+/// Drops comments and whitespace differences, which don't change the ABI.
+fn normalize(decl: &str) -> Vec<String> {
+    decl.lines()
+        .map(|line| {
+            let line = line.split("//").next().unwrap();
+            let line = match (line.find("/*"), line.find("*/")) {
+                (Some(start), Some(end)) if start < end => {
+                    format!("{}{}", &line[..start], &line[end + 2..])
+                }
+                _ => line.to_string(),
+            };
+            line.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn indent(text: &str, prefix: &str) -> String {
+    text.lines()
+        .map(|line| format!("{prefix}{line}\n"))
+        .collect()
+}
+
+fn line_diff(old: &str, new: &str) -> String {
+    let old: Vec<&str> = old.lines().collect();
+    let new: Vec<&str> = new.lines().collect();
+    let mut lcs = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            lcs[i][j] = if old[i].trim() == new[j].trim() {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+
+    let mut out = String::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i].trim() == new[j].trim() {
+            out.push_str(&format!("      {}\n", old[i]));
+            i += 1;
+            j += 1;
+        } else if j < new.len() && (i == old.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
+            out.push_str(&format!("    + {}\n", new[j]));
+            j += 1;
+        } else {
+            out.push_str(&format!("    - {}\n", old[i]));
+            i += 1;
+        }
+    }
+    out
 }
 
 fn remove_dir_all(path: &str) {
@@ -624,12 +769,14 @@ fn copy_file(from: &str, to: &str) {
         windows_safe_path(&cwd.join(to)),
     )
     .expect(&format!("Unable to copy {from} to {to}"));
+    set_file_mode(&windows_safe_path(&cwd.join(to)));
 }
 
 fn copy_files(from: &str, to: &str) {
     let cwd = env::current_dir().unwrap();
 
     log::debug!("Copy from path {:?}", windows_safe_path(&cwd.join(from)));
+    fs::create_dir_all(windows_safe_path(&cwd.join(to))).unwrap();
     let files: Vec<fs::DirEntry> = windows_safe_path(&cwd.join(from))
         .as_path()
         .read_dir()
@@ -649,9 +796,20 @@ fn copy_files(from: &str, to: &str) {
             windows_safe_path(&cwd.join(from).join(&fname)),
             windows_safe_path(&cwd.join(to).join(&fname)),
         )
-        .expect("Unable to copy sdkconfig.defaults");
+        .unwrap_or_else(|e| panic!("Unable to copy {from}/{fname} to {to}: {e}"));
+        set_file_mode(&windows_safe_path(&cwd.join(to).join(&fname)));
     }
 }
+
+/// Some ESP-IDF blobs carry the executable bit, which `fs::copy` would carry over.
+#[cfg(unix)]
+fn set_file_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_path: &Path) {}
 
 fn build(cwd: &str, args: &[&str]) {
     let mut adapted_args = Vec::new();
@@ -686,8 +844,27 @@ fn build(cwd: &str, args: &[&str]) {
     }
 }
 
-fn ar(chip: &str, cwd: &str, args: &[&str]) {
-    let ar = if ["esp32", "esp32s2", "esp32s3"].contains(&chip) {
+fn bt_target(idf_path: &str, chip: &str) -> String {
+    let cmake = fs::read_to_string(format!("{idf_path}/components/bt/CMakeLists.txt")).unwrap();
+    let symbol = format!("CONFIG_IDF_TARGET_{}", chip.to_ascii_uppercase());
+    let lines: Vec<&str> = cmake.lines().map(str::trim).collect();
+    lines
+        .windows(2)
+        .find_map(|pair| {
+            let target = pair[1]
+                .strip_prefix("set(TARGET_SRC_NAME \"")?
+                .split_once('"')?
+                .0;
+            pair[0]
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == symbol)
+                .then(|| target.to_string())
+        })
+        .unwrap_or_else(|| chip.to_string())
+}
+
+fn ar(is_xtensa: bool, cwd: &str, args: &[&str]) {
+    let ar = if is_xtensa {
         "xtensa-esp-elf-ar"
     } else {
         "riscv32-esp-elf-ar"
