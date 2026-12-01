@@ -52,6 +52,18 @@ fn main() {
     let dst = "./include";
 
     log::info!("Copy common headers");
+    // Headers ESP-IDF dropped would otherwise linger, so only keep the chip directories.
+    for entry in fs::read_dir(dst).unwrap().filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.is_dir() && Path::new("./libs").join(entry.file_name()).is_dir() {
+            continue;
+        }
+        if path.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+    }
     copy_files(
         &format!("{idf_path}/components/wpa_supplicant/esp_supplicant/include"),
         &format!("{dst}"),
@@ -764,6 +776,7 @@ fn copy_files(from: &str, to: &str) {
     let cwd = env::current_dir().unwrap();
 
     log::debug!("Copy from path {:?}", windows_safe_path(&cwd.join(from)));
+    fs::create_dir_all(windows_safe_path(&cwd.join(to))).unwrap();
     let files: Vec<fs::DirEntry> = windows_safe_path(&cwd.join(from))
         .as_path()
         .read_dir()
