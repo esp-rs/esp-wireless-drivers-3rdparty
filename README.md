@@ -13,3 +13,5 @@ Wireless software drivers mainly contains of hardware drivers, wireless protocol
 2. in the root directory of this project, run `cargo xtask` (or `cargo xtask <chip>...` for specific or new chips) to recompile `helper_project` to generate new libraries and header files
 
 3. file of `version` in the root directory mark the esp-idf's version
+
+4. `cargo xtask` prints a `WARNING` for every BT controller OS adapter declaration (structs, version and magic values, `extern` functions) that changed since the previous esp-idf version. esp-radio mirrors these by hand, so update it to match
